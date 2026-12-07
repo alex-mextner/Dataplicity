@@ -269,10 +269,22 @@ def fix_m2m_lifecycle():
     from dataplicity.m2m import wsclient
     from lomond.persist import persist
 
+    WSClient = wsclient.WSClient
+    if not getattr(wsclient, "_serialized_send_fix_applied", False):
+        send_bytes = WSClient.send_bytes
+
+        def _send_bytes(self, packet_bytes):
+            # All port-forward threads share one stateful compressor. Keep
+            # compression and socket writes in the same order across channels.
+            with self.write_lock:
+                return send_bytes(self, packet_bytes)
+
+        WSClient.send_bytes = _send_bytes
+        wsclient._serialized_send_fix_applied = True
+
     if getattr(wsclient, "_lifecycle_fix_applied", False):
         return
 
-    WSClient = wsclient.WSClient
     init = WSClient.__init__
     close = WSClient.close
 
