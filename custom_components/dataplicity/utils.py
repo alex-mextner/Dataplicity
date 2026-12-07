@@ -145,6 +145,20 @@ def install_package(
     return True
 
 
+class _ConnectionCloseEvent:
+    """Keep socket hang-ups local, while honoring service-wide shutdown."""
+
+    def __init__(self, service_event):
+        self._service_event = service_event
+        self._connection_event = threading.Event()
+
+    def is_set(self):
+        return self._service_event.is_set() or self._connection_event.is_set()
+
+    def set(self):
+        self._connection_event.set()
+
+
 class _ConnectionEOF(BaseException):
     """Signals that a forwarded socket has reached EOF.
 
@@ -186,6 +200,11 @@ def fix_portforward_eof():
     it. Reloading the config entry does not help either, the orphaned thread
     just keeps running.
 
+    POLLERR/POLLHUP without readable data takes another upstream path, which
+    sets close_event. Give each connection a local event so a single socket
+    cannot stop every forwarded connection. Manager shutdown remains visible
+    through the same event view.
+
     The connection therefore leaves the loop on its own: recv() raises a
     BaseException that escapes the `except Exception` around it, still runs the
     `finally` cleanup of run(), and is swallowed by a wrapper.
@@ -195,8 +214,13 @@ def fix_portforward_eof():
     if getattr(portforward, "_eof_fix_applied", False):
         return
 
+    init = portforward.Connection.__init__
     connect = portforward.Connection._connect
     run = portforward.Connection.run
+
+    def _init(self, *args, **kwargs):
+        init(self, *args, **kwargs)
+        self._close_event = _ConnectionCloseEvent(self._close_event)
 
     def _connect(self) -> bool:
         connected = connect(self)
@@ -210,6 +234,7 @@ def fix_portforward_eof():
         except _ConnectionEOF:
             _LOGGER.debug("Port forward connection closed by peer")
 
+    portforward.Connection.__init__ = _init
     portforward.Connection._connect = _connect
     portforward.Connection.run = _run
     portforward._eof_fix_applied = True
